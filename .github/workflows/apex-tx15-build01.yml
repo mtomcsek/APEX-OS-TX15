@@ -1,0 +1,148 @@
+name: APEX TX15 - Native firmware build 01
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/edgetx/edgetx-dev:2.12
+    steps:
+      - name: Fetch EdgeTX v2.12.6 and apply APEX native splash patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --branch v2.12.6 --recursive https://github.com/EdgeTX/edgetx.git upstream
+          cat > apply_apex.py <<'PY_APEX'
+          #!/usr/bin/env python3
+          import argparse
+          from pathlib import Path
+          import subprocess
+
+          REL = 'radio/src/gui/colorlcd/startup_shutdown.cpp'
+          MARK = '// APEX OS V0.1 ALPHA2'
+          EDITS = [
+          ('static Window* splashScreen = nullptr;', '''static Window* splashScreen = nullptr;
+
+          // APEX OS V0.1 ALPHA2: cosmetic only; no RC or configuration writes.
+          static lv_obj_t* apexBootSweep = nullptr;
+          static tmr10ms_t apexBootStart = 0;
+
+          static void apexBootAnimate()
+          {
+            if (!apexBootSweep) return;
+            const uint32_t phase = static_cast<uint32_t>(get_tmr10ms() - apexBootStart) % 120u;
+            const uint32_t step = phase <= 60u ? phase : 120u - phase;
+            lv_obj_set_x(apexBootSweep, 80 + (260u * step) / 60u);
+          }
+          '''),
+          ('  bg->show(bg->hasImage());', '''  // Prefer APEX asset only at the supported TX15 resolution.
+            if (LCD_W == 480 && LCD_H == 320 && sdMounted()) {
+              auto apexBg = new StaticImage(splashScreen, {0, 0, LCD_W, LCD_H},
+                                            "/APEX_OS/boot.png");
+              apexBg->show(apexBg->hasImage());
+              if (apexBg->hasImage()) {
+                bg->show(false);
+                bg = apexBg;
+                apexBootSweep = lv_obj_create(splashScreen->getLvObj());
+                if (apexBootSweep) {
+                  lv_obj_remove_style_all(apexBootSweep);
+                  lv_obj_clear_flag(apexBootSweep, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+                  lv_obj_set_size(apexBootSweep, 60, 4);
+                  lv_obj_set_pos(apexBootSweep, 80, 252);
+                  lv_obj_set_style_bg_color(apexBootSweep, lv_color_hex(0x9CFF00), 0);
+                  lv_obj_set_style_bg_opa(apexBootSweep, LV_OPA_COVER, 0);
+                  lv_obj_set_style_radius(apexBootSweep, 2, 0);
+                  apexBootStart = get_tmr10ms();
+                }
+              }
+            }
+            bg->show(bg->hasImage());'''),
+          ('  if (splashScreen) {\n    splashScreen->deleteLater();', '''  apexBootSweep = nullptr; // child belongs to splash window
+            if (splashScreen) {
+              splashScreen->deleteLater();'''),
+          ('    while (splashStartTime >= get_tmr10ms()) {\n      LvglWrapper::instance()->run();', '''    while (splashStartTime >= get_tmr10ms()) {
+                apexBootAnimate(); // existing timeout, watchdog and skip logic unchanged
+                LvglWrapper::instance()->run();'''),
+          ]
+
+          def patch(source):
+              if MARK in source:
+                  raise ValueError('APEX marker already present; use pristine source')
+              for old,new in EDITS:
+                  if source.count(old)!=1:
+                      raise ValueError('Unexpected upstream source; no patch applied: '+old[:70])
+              for old,new in EDITS:
+                  source=source.replace(old,new,1)
+              return source
+
+          def main():
+              p=argparse.ArgumentParser()
+              p.add_argument('checkout',type=Path)
+              a=p.parse_args()
+              root=a.checkout.resolve()
+              def git(*args):
+                  return subprocess.check_output(['git','-C',str(root),*args],text=True).strip()
+              if git('rev-parse','HEAD') != git('rev-parse','refs/tags/v2.12.6^{commit}'):
+                  raise SystemExit('Wrong version: expected v2.12.6 exactly')
+              if git('status','--porcelain','--',REL):
+                  raise SystemExit('Upstream file has local changes; refusing')
+              target=root/REL
+              target.write_text(patch(target.read_text(encoding='utf-8')),encoding='utf-8')
+              print('APEX native patch applied')
+
+          if __name__=='__main__': main()
+          PY_APEX
+          python3 apply_apex.py upstream
+          mkdir -p output
+          git -C upstream diff --check
+          git -C upstream diff > output/APEX_NATIVE_BUILD01.patch
+          test -s output/APEX_NATIVE_BUILD01.patch
+          git -C upstream rev-parse HEAD > output/UPSTREAM_COMMIT.txt
+          git -C upstream submodule status --recursive > output/SUBMODULES.txt
+          cp upstream/LICENSE output/LICENSE
+          cp apply_apex.py output/apply_apex.py
+      - name: Compile real TX15 UF2 firmware
+        shell: bash
+        working-directory: upstream
+        env:
+          FLAVOR: tx15
+          EXTRA_OPTIONS: -DTRANSLATIONS=EN -DBLUETOOTH=YES -DPOWER_LED_BLUE=YES
+          EDGETX_VERSION_SUFFIX: apex-a2-build01
+          CMAKE_BUILD_PARALLEL_LEVEL: 3
+        run: |
+          set -euo pipefail
+          bash ./tools/build-gh.sh
+      - name: Validate and package engineering build
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(upstream/tx15-*.uf2)
+          test "${#files[@]}" = 1
+          cp "${files[0]}" output/APEX_OS_TX15_BUILD01_UNTESTED.uf2
+          python3 - <<'PY_VERIFY'
+          import struct, pathlib
+          p = pathlib.Path('output/APEX_OS_TX15_BUILD01_UNTESTED.uf2')
+          data = p.read_bytes()
+          assert len(data) > 0 and len(data) % 512 == 0
+          count = len(data) // 512
+          seen = set()
+          for i in range(count):
+              b = data[i*512:(i+1)*512]
+              a,c,flags,addr,size,num,total,family = struct.unpack_from('<8I', b)
+              assert (a,c,struct.unpack_from('<I',b,508)[0]) == (0x0A324655,0x9E5D5157,0x0AB16F30)
+              assert 0 < size <= 476 and total == count and num < count and num not in seen
+              seen.add(num)
+          assert len(seen) == count
+          print(f'UF2 structural check: {count} blocks, PASS; not hardware validation')
+          PY_VERIFY
+          (cd output && sha256sum *.uf2 > SHA256SUMS.txt)
+          printf '%s\n' 'UNTESTED ENGINEERING BUILD. DO NOT FLASH BEFORE REVIEW.' 'Native splash patch only; automatic App mode not implemented.' 'Keep the original EdgeTX 2.12.6 UF2 and both storage backups.' > output/READ_FIRST.txt
+      - name: Downloadable firmware and source provenance
+        uses: actions/upload-artifact@v7
+        with:
+          name: APEX-TX15-BUILD01-UNTESTED
+          path: output/
+          if-no-files-found: error
