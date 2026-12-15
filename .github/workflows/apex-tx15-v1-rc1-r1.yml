@@ -1,0 +1,221 @@
+name: APEX TX15 - V1.0 RC1 R1 shutdown fix
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/apex-tx15-v1-rc1-r1.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/edgetx/edgetx-dev:2.12
+    steps:
+      - name: Fetch EdgeTX v2.12.6 and apply APEX native splash patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --branch v2.12.6 --recursive https://github.com/EdgeTX/edgetx.git upstream
+          cat > apply_apex.py <<'PY_APEX'
+          #!/usr/bin/env python3
+          import argparse
+          from pathlib import Path
+          import subprocess
+
+          REL = 'radio/src/gui/colorlcd/startup_shutdown.cpp'
+          MARK = '// APEX OS V0.1 ALPHA2'
+          EDITS = [
+          ('static Window* splashScreen = nullptr;', '''static Window* splashScreen = nullptr;
+
+          // APEX OS V0.1 ALPHA2: cosmetic only; no RC or configuration writes.
+          static lv_obj_t* apexBootSweep = nullptr;
+          static tmr10ms_t apexBootStart = 0;
+
+          static void apexBootAnimate()
+          {
+            if (!apexBootSweep) return;
+            const uint32_t phase = static_cast<uint32_t>(get_tmr10ms() - apexBootStart) % 120u;
+            const uint32_t step = phase <= 60u ? phase : 120u - phase;
+            lv_obj_set_x(apexBootSweep, 80 + (260u * step) / 60u);
+          }
+          '''),
+          ('  bg->show(bg->hasImage());', '''  // Prefer APEX asset only at the supported TX15 resolution.
+            if (LCD_W == 480 && LCD_H == 320 && sdMounted()) {
+              auto apexBg = new StaticImage(splashScreen, {0, 0, LCD_W, LCD_H},
+                                            "/APEX_OS/boot.png");
+              apexBg->show(apexBg->hasImage());
+              if (apexBg->hasImage()) {
+                bg->show(false);
+                bg = apexBg;
+                apexBootSweep = lv_obj_create(splashScreen->getLvObj());
+                if (apexBootSweep) {
+                  lv_obj_remove_style_all(apexBootSweep);
+                  lv_obj_clear_flag(apexBootSweep, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+                  lv_obj_set_size(apexBootSweep, 60, 4);
+                  lv_obj_set_pos(apexBootSweep, 80, 252);
+                  lv_obj_set_style_bg_color(apexBootSweep, lv_color_hex(0x9CFF00), 0);
+                  lv_obj_set_style_bg_opa(apexBootSweep, LV_OPA_COVER, 0);
+                  lv_obj_set_style_radius(apexBootSweep, 2, 0);
+                  apexBootStart = get_tmr10ms();
+                }
+              }
+            }
+            bg->show(bg->hasImage());'''),
+          ('  if (splashScreen) {\n    splashScreen->deleteLater();', '''  apexBootSweep = nullptr; // child belongs to splash window
+            if (splashScreen) {
+              splashScreen->deleteLater();'''),
+          ('    while (splashStartTime >= get_tmr10ms()) {\n      LvglWrapper::instance()->run();', '''    while (splashStartTime >= get_tmr10ms()) {
+                apexBootAnimate(); // existing timeout, watchdog and skip logic unchanged
+                LvglWrapper::instance()->run();'''),
+          ]
+
+          def patch(source):
+              if MARK in source:
+                  raise ValueError('APEX marker already present; use pristine source')
+              for old,new in EDITS:
+                  if source.count(old)!=1:
+                      raise ValueError('Unexpected upstream source; no patch applied: '+old[:70])
+              for old,new in EDITS:
+                  source=source.replace(old,new,1)
+              return source
+
+          def main():
+              p=argparse.ArgumentParser()
+              p.add_argument('checkout',type=Path)
+              a=p.parse_args()
+              root=a.checkout.resolve()
+              def git(*args):
+                  return subprocess.check_output(['git','-C',str(root),*args],text=True).strip()
+              if git('rev-parse','HEAD') != git('rev-parse','refs/tags/v2.12.6^{commit}'):
+                  raise SystemExit('Wrong version: expected v2.12.6 exactly')
+              if git('status','--porcelain','--',REL):
+                  raise SystemExit('Upstream file has local changes; refusing')
+              target=root/REL
+              target.write_text(patch(target.read_text(encoding='utf-8')),encoding='utf-8')
+              print('APEX native patch applied')
+
+          if __name__=='__main__': main()
+          PY_APEX
+          python3 apply_apex.py upstream
+          cat > apply_apex_appmode.py <<'PY_APP'
+          from pathlib import Path
+          import json
+          import sys
+          import subprocess
+          root = Path(sys.argv[1]).resolve()
+          expected = "d218bfefc2f8ab84aba8577e58529126fe724fa5"
+          assert subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).strip() == expected
+          edits = json.loads("[[\"radio/src/gui/colorlcd/mainview/view_main.h\",\"  void hideTopBarEdgeTxButton();\",\"  void hideTopBarEdgeTxButton();\\n  void apexStartAppMode();\"],[\"radio/src/gui/colorlcd/mainview/view_main.cpp\",\"#include \\\"widget.h\\\"\",\"#include \\\"widget.h\\\"\\n#if defined(LUA)\\n#include \\\"../../../lua/lua_widget.h\\\"\\n#endif\"],[\"radio/src/gui/colorlcd/mainview/view_main.cpp\",\"void ViewMain::show(bool visible)\\n{\",\"// APEX BUILD02: one explicit boot-time entry, never re-enter on exit.\\nvoid ViewMain::apexStartAppMode()\\n{\\n#if defined(LUA)\\n  if (deleted() || !isVisible || !tile_view || LCD_W != 480 || LCD_H != 320)\\n    return;\\n  const unsigned view = getCurrentMainView();\\n  if (view >= getMainViewsCount() || view >= MAX_CUSTOM_SCREENS ||\\n      !isAppMode(view) || !customScreens[view])\\n    return;\\n  auto widget = customScreens[view]->getWidget(0);\\n  if (!widget || widget->deleted() || widget->isFullscreen())\\n    return;\\n  const auto factory = widget->getFactory();\\n  if (!factory || !factory->isLuaWidgetFactory() ||\\n      strcmp(factory->getName(), \\\"APEX OS A2\\\") != 0)\\n    return;\\n  auto lua = static_cast<LuaWidget*>(widget);\\n  if (lua->isDisabled()) return;\\n  // Same native path as the stock long-press action. No synthetic key events.\\n  widget->setFullscreen(true);\\n#endif\\n}\\n\\nvoid ViewMain::show(bool visible)\\n{\"],[\"radio/src/edgetx.cpp\",\"  TRACE(\\\"edgeTxInit\\\");\",\"  TRACE(\\\"edgeTxInit\\\");\\n#if defined(COLORLCD) && defined(LUA)\\n  bool apexBootChecksCompleted = false;\\n#endif\"],[\"radio/src/edgetx.cpp\",\"      checkAll(true);\\n      PLAY_MODEL_NAME();\",\"      checkAll(true);\\n      PLAY_MODEL_NAME();\\n#if defined(COLORLCD) && defined(LUA)\\n      apexBootChecksCompleted = true;\\n#endif\"],[\"radio/src/edgetx.cpp\",\"  pulsesStart();\\n  WDG_ENABLE(WDG_DURATION);\\n}\",\"  pulsesStart();\\n  WDG_ENABLE(WDG_DURATION);\\n#if defined(COLORLCD) && defined(LUA)\\n  // Never run on calibration, unexpected shutdown or skipped boot checks.\\n  if (apexBootChecksCompleted && !UNEXPECTED_SHUTDOWN() && sdMounted())\\n    ViewMain::instance()->apexStartAppMode();\\n#endif\\n}\"],[\"radio/src/lua/lua_widget.cpp\",\"  errorMessage = std::string(\\\"ERROR in \\\") + funcName + \\\": \\\" + lua_err;\",\"  errorMessage = std::string(\\\"ERROR in \\\") + funcName + \\\": \\\" + lua_err;\\n  // APEX only: use the existing deferred fullscreen exit on script failure.\\n  if (fullscreen && strcmp(factory->getName(), \\\"APEX OS A2\\\") == 0)\\n    closeFullscreen();\"]]")
+          pending = {}
+          for rel, old, new in edits:
+              path = root / rel
+              source = pending.get(path, path.read_text(encoding="utf-8"))
+              if source.count(old) != 1:
+                  raise SystemExit("Unexpected anchor in " + rel + ": " + old[:80])
+              pending[path] = source.replace(old,new,1)
+          for path, source in pending.items():
+              path.write_text(source,encoding="utf-8")
+          print("APEX BUILD02 native App mode patch applied; 7 exact anchors")
+          PY_APP
+          python3 apply_apex_appmode.py upstream
+          cat > apply_apex_system.py <<'PY_SYSTEM'
+          from pathlib import Path
+          import json
+          import sys
+          import subprocess
+          root = Path(sys.argv[1]).resolve()
+          assert subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).strip() == "d218bfefc2f8ab84aba8577e58529126fe724fa5"
+          edits = json.loads("[[\"radio/src/gui/colorlcd/mainview/view_main.h\",\"  void apexStartAppMode();\",\"  void apexStartAppMode();\\n  static bool apexHandleSys(event_t event);\"],[\"radio/src/gui/colorlcd/mainview/view_main.cpp\",\"#include \\\"widget.h\\\"\",\"#include \\\"widget.h\\\"\\n#include \\\"layer.h\\\"\"],[\"radio/src/gui/colorlcd/mainview/view_main.cpp\",\"// APEX BUILD02: one explicit boot-time entry, never re-enter on exit.\\nvoid ViewMain::apexStartAppMode()\\n{\\n#if defined(LUA)\\n  if (deleted() || !isVisible || !tile_view || LCD_W != 480 || LCD_H != 320)\\n    return;\\n  const unsigned view = getCurrentMainView();\\n  if (view >= getMainViewsCount() || view >= MAX_CUSTOM_SCREENS ||\\n      !isAppMode(view) || !customScreens[view])\\n    return;\\n  auto widget = customScreens[view]->getWidget(0);\\n  if (!widget || widget->deleted() || widget->isFullscreen())\\n    return;\\n  const auto factory = widget->getFactory();\\n  if (!factory || !factory->isLuaWidgetFactory() ||\\n      strcmp(factory->getName(), \\\"APEX OS A2\\\") != 0)\\n    return;\\n  auto lua = static_cast<LuaWidget*>(widget);\\n  if (lua->isDisabled()) return;\\n  // Same native path as the stock long-press action. No synthetic key events.\\n  widget->setFullscreen(true);\\n#endif\\n}\\n\\nvoid ViewMain::show(bool visible)\\n{\",\"// APEX BUILD03: only the configured current APEX App-mode widget.\\n#if defined(LUA)\\nstatic LuaWidget* apexCurrentApp(ViewMain* main)\\n{\\n  if (!main || main->deleted() || LCD_W != 480 || LCD_H != 320)\\n    return nullptr;\\n  const unsigned view = main->getCurrentMainView();\\n  if (view >= main->getMainViewsCount() || view >= MAX_CUSTOM_SCREENS ||\\n      !main->isAppMode(view) || !customScreens[view])\\n    return nullptr;\\n  auto widget = customScreens[view]->getWidget(0);\\n  if (!widget || widget->deleted()) return nullptr;\\n  const auto factory = widget->getFactory();\\n  if (!factory || !factory->isLuaWidgetFactory() ||\\n      strcmp(factory->getName(), \\\"APEX OS A2\\\") != 0)\\n    return nullptr;\\n  return static_cast<LuaWidget*>(widget);\\n}\\n#endif\\n\\n// One automatic entry after the original boot checks, with explicit SD bypass.\\nvoid ViewMain::apexStartAppMode()\\n{\\n#if defined(LUA)\\n  if (deleted() || !isVisible || !tile_view || Layer::back() != this ||\\n      !sdMounted() || isFileAvailable(\\\"/APEX_OS/SAFE_MODE\\\", true))\\n    return;\\n  auto app = apexCurrentApp(this);\\n  if (app && !app->isDisabled() && !app->isFullscreen())\\n    app->setFullscreen(true);\\n#endif\\n}\\n\\nbool ViewMain::apexHandleSys(event_t event)\\n{\\n#if defined(LUA) && defined(HARDWARE_KEYS)\\n  if (event != EVT_KEY_BREAK(KEY_SYS) && event != EVT_KEY_LONG(KEY_SYS))\\n    return false;\\n  auto main = _instance;\\n  // Never intercept keys in startup dialogs, other apps or system pages.\\n  if (!main || !main->tile_view || Layer::back() != main || main->viewMainMenu)\\n    return false;\\n  auto app = apexCurrentApp(main);\\n  if (!app) return false;\\n  if (app->isFullscreen()) {\\n    // Exit using the stock cleanup path before opening the stock radio setup.\\n    app->setFullscreen(false);\\n    QuickMenu::openPage(QM_RADIO_SETUP);\\n    return true;\\n  }\\n  // From the APEX preview, long SYS returns to the APEX fullscreen app.\\n  if (event == EVT_KEY_LONG(KEY_SYS) && main->isVisible &&\\n      !main->widget_select && !app->isDisabled()) {\\n    app->setFullscreen(true);\\n    return true;\\n  }\\n#endif\\n  return false;\\n}\\n\\nvoid ViewMain::show(bool visible)\\n{\"],[\"radio/src/gui/colorlcd/LvglWrapper.cpp\",\"    // no focused item ?\\n    auto obj = get_focus_obj(keyboardDevice);\",\"    // APEX BUILD03: reserve SYS only for the active APEX app/preview.\\n    // Keep native keyboard feedback and do not route the consumed event to Lua.\\n    if (ViewMain::apexHandleSys(evt)) {\\n      data->state = LV_INDEV_STATE_RELEASED;\\n      backup_kb_data(data);\\n      return;\\n    }\\n\\n    // no focused item ?\\n    auto obj = get_focus_obj(keyboardDevice);\"]]")
+          pending = {}
+          for rel, old, new in edits:
+              path = root / rel
+              source = pending.get(path, path.read_text(encoding="utf-8"))
+              if source.count(old) != 1:
+                  raise SystemExit("Unexpected BUILD03 anchor in " + rel + ": " + old[:80])
+              pending[path] = source.replace(old,new,1)
+          for path, source in pending.items():
+              path.write_text(source,encoding="utf-8")
+          print("APEX BUILD03 native system interface: 4 exact anchors verified")
+          PY_SYSTEM
+          python3 apply_apex_system.py upstream
+          cat > apply_apex_rc1.py <<'PY_RC'
+          from pathlib import Path
+          import sys
+          p=Path(sys.argv[1]) / "radio/src/gui/colorlcd/startup_shutdown.cpp"
+          s=p.read_text(encoding="utf-8")
+          old="    if (sdMounted() && !shutdownSplashImg)\n      shutdownSplashImg = BitmapBuffer::loadBitmap(\n          BITMAPS_PATH \"/\" SHUTDOWN_SPLASH_FILE, BMP_RGB565);"
+          new="    // RC1: prefer the APEX shutdown asset, retain the stock progress ring and fallback.\n    if (sdMounted() && !shutdownSplashImg) {\n      if (LCD_W == 480 && LCD_H == 320)\n        shutdownSplashImg = BitmapBuffer::loadBitmap(\n            \"/APEX_OS/shutdown.png\", BMP_RGB565);\n      if (!shutdownSplashImg)\n        shutdownSplashImg = BitmapBuffer::loadBitmap(\n            BITMAPS_PATH \"/\" SHUTDOWN_SPLASH_FILE, BMP_RGB565);\n    }"
+          assert s.count(old)==1
+          p.write_text(s.replace(old,new,1),encoding="utf-8")
+          print("RC1 shutdown asset patch: PASS")
+          PY_RC
+          python3 apply_apex_rc1.py upstream
+          cat > apply_apex_rc1_r1.py <<'PY_R1'
+          from pathlib import Path
+          import sys
+          p=Path(sys.argv[1]) / "radio/src/gui/colorlcd/startup_shutdown.cpp"
+          s=p.read_text(encoding="utf-8")
+          edits=[["static BitmapBuffer* shutdownSplashImg = nullptr;","static BitmapBuffer* shutdownSplashImg = nullptr;\n\n// APEX RC1 R1: bounded optional header image; native text/bar always available.\n// No power-state, watchdog, confirmation or shutdown-delay changes.\nstatic BitmapBuffer* apexShutdownLogo = nullptr;\nstatic lv_obj_t* apexShutdownBar = nullptr;\n\nstatic bool apexShutdownLogoOK()\n{\n  // Restrict the optional file to the shipped small RGB PNG header.\n  if (!sdMounted() || availableMemory() < 180u * 1024u) return false;\n  FIL file;\n  if (f_open(&file, \"/APEX_OS/shutdown.png\", FA_OPEN_EXISTING | FA_READ) != FR_OK)\n    return false;\n  uint8_t h[24] = {};\n  UINT n = 0;\n  bool ok = f_size(&file) <= 65536u &&\n            f_read(&file, h, sizeof(h), &n) == FR_OK && n == sizeof(h);\n  f_close(&file);\n  const uint8_t expected[] = {137,80,78,71,13,10,26,10,0,0,0,13,\n                              'I','H','D','R',0,0,0,216,0,0,0,49};\n  return ok && memcmp(h, expected, sizeof(expected)) == 0;\n}\n\nstatic void apexShutdownLabel(const char* label, int y, bool large)\n{\n  new StaticText(shutdownWindow, {0, y, LCD_W, 40}, label,\n                 COLOR_WHITE_INDEX, (large ? FONT(XL) : FONT(STD)) | CENTERED);\n}\n\nstatic lv_obj_t* apexShutdownRect(int x, int y, int w, int h, uint32_t rgb)\n{\n  auto obj = lv_obj_create(shutdownWindow->getLvObj());\n  lv_obj_remove_style_all(obj);\n  lv_obj_clear_flag(obj, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);\n  lv_obj_set_pos(obj, x, y);\n  lv_obj_set_size(obj, w, h);\n  lv_obj_set_style_bg_color(obj, lv_color_hex(rgb), 0);\n  lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);\n  return obj;\n}\n\nstatic void apexCreateShutdown()\n{\n  shutdownWindow = new Window(MainWindow::instance(), {0, 0, LCD_W, LCD_H});\n  shutdownWindow->setWindowFlag(OPAQUE);\n  lv_obj_set_parent(shutdownWindow->getLvObj(), lv_layer_top());\n  etx_solid_bg(shutdownWindow->getLvObj(), COLOR_BLACK_INDEX);\n\n  if (apexShutdownLogoOK())\n    apexShutdownLogo = BitmapBuffer::loadBitmap(\"/APEX_OS/shutdown.png\", BMP_RGB565);\n  if (apexShutdownLogo &&\n      (apexShutdownLogo->width() != 216 || apexShutdownLogo->height() != 49)) {\n    delete apexShutdownLogo;\n    apexShutdownLogo = nullptr;\n  }\n  if (apexShutdownLogo) {\n    auto canvas = apexShutdownLogo->addCanvas(shutdownWindow);\n    lv_obj_set_pos(canvas, (LCD_W - 216) / 2, 34);\n  } else {\n    apexShutdownLabel(\"APEX\", 34, true);\n  }\n  apexShutdownLabel(\"APEX OS V1.0 RC1 R1\", 99, true);\n  apexShutdownLabel(\"SHUTTING DOWN\", 155, false);\n  apexShutdownRect(70, 212, 340, 8, 0x263823);\n  apexShutdownBar = apexShutdownRect(70, 212, 1, 8, 0x9CFF00);\n  apexShutdownLabel(\"POWERED BY: APEX\", 265, false);\n}\n"],["    if (shutdownSplashImg) shutdownSplashImg->removeCanvas();\n    shutdownWindow->deleteLater();","    if (shutdownSplashImg) shutdownSplashImg->removeCanvas();\n    if (apexShutdownLogo) {\n      apexShutdownLogo->removeCanvas();\n      delete apexShutdownLogo;\n      apexShutdownLogo = nullptr;\n    }\n    apexShutdownBar = nullptr;\n    shutdownWindow->deleteLater();"],["  if (totalDuration == 0) return;\n\n  if (shutdownWindow == nullptr) {","  if (totalDuration == 0) return;\n\n  if (LCD_W == 480 && LCD_H == 320) {\n    if (!apexShutdownBar) {\n      if (shutdownWindow) cancelShutdownAnimation();\n      apexCreateShutdown();\n    }\n    const uint32_t elapsed = duration < totalDuration ? duration : totalDuration;\n    const uint32_t width = static_cast<uint32_t>(\n        (static_cast<uint64_t>(elapsed) * 340u) / totalDuration);\n    lv_obj_set_width(apexShutdownBar, width ? width : 1);\n    LvglWrapper::instance()->run();\n    return;\n  }\n\n  if (shutdownWindow == nullptr) {"]]
+          for old,new in edits:
+              assert s.count(old)==1, old[:80]
+              s=s.replace(old,new,1)
+          p.write_text(s,encoding="utf-8")
+          print("RC1 R1 shutdown native graphics: 3 exact anchors PASS")
+          PY_R1
+          python3 apply_apex_rc1_r1.py upstream
+          mkdir -p output
+          git -C upstream diff --check
+          git -C upstream diff > output/APEX_NATIVE_V1_RC1_R1.patch
+          test -s output/APEX_NATIVE_V1_RC1_R1.patch
+          git -C upstream rev-parse HEAD > output/UPSTREAM_COMMIT.txt
+          git -C upstream submodule status --recursive > output/SUBMODULES.txt
+          cp upstream/LICENSE output/LICENSE
+          cp apply_apex.py output/apply_apex.py
+          cp apply_apex_appmode.py output/apply_apex_appmode.py
+          cp apply_apex_system.py output/apply_apex_system.py
+          cp apply_apex_rc1.py output/apply_apex_rc1.py
+          cp apply_apex_rc1_r1.py output/apply_apex_rc1_r1.py
+      - name: Compile real TX15 UF2 firmware
+        shell: bash
+        working-directory: upstream
+        env:
+          FLAVOR: tx15
+          EXTRA_OPTIONS: -DTRANSLATIONS=EN -DBLUETOOTH=YES -DPOWER_LED_BLUE=YES
+          EDGETX_VERSION_SUFFIX: apex-v1-rc1-r1
+          CMAKE_BUILD_PARALLEL_LEVEL: 3
+        run: |
+          set -euo pipefail
+          bash ./tools/build-gh.sh
+      - name: Validate and package engineering build
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(upstream/tx15-*.uf2)
+          test "${#files[@]}" = 1
+          cp "${files[0]}" output/APEX_OS_TX15_V1.0_RC1_R1.uf2
+          python3 - <<'PY_VERIFY'
+          import struct, pathlib
+          p = pathlib.Path('output/APEX_OS_TX15_V1.0_RC1_R1.uf2')
+          data = p.read_bytes()
+          assert len(data) > 0 and len(data) % 512 == 0
+          count = len(data) // 512
+          seen = set()
+          for i in range(count):
+              b = data[i*512:(i+1)*512]
+              a,c,flags,addr,size,num,total,family = struct.unpack_from('<8I', b)
+              assert (a,c,struct.unpack_from('<I',b,508)[0]) == (0x0A324655,0x9E5D5157,0x0AB16F30)
+              assert 0 < size <= 476 and total == count and num < count and num not in seen
+              seen.add(num)
+          assert len(seen) == count
+          print(f'UF2 structural check: {count} blocks, PASS; not hardware validation')
+          PY_VERIFY
+          (cd output && sha256sum *.uf2 > SHA256SUMS.txt)
+          printf '%s\n' 'RC1 R1 SHUTDOWN FIX. HARDWARE TEST REQUIRED. DO NOT FLASH BEFORE REVIEW.' 'BUILD03: BUILD02 boot and fullscreen preserved. SYS in APEX fullscreen opens stock radio setup. After closing setup, long SYS on APEX preview returns to fullscreen. Optional empty /APEX_OS/SAFE_MODE file disables boot auto-entry; manual entry remains available. Optional SD shutdown.png must be 216x49 PNG, otherwise native fallback. Hardware tests required.' 'Keep the original EdgeTX 2.12.6 UF2 and both storage backups.' > output/READ_FIRST.txt
+      - name: Downloadable firmware and source provenance
+        uses: actions/upload-artifact@v7
+        with:
+          name: APEX-TX15-V1-RC1-R1-UNTESTED
+          path: output/
+          if-no-files-found: error
